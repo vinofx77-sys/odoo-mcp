@@ -465,7 +465,7 @@ _DIGEST_FIELDS = [
 @mcp.tool(name="odoo_digest_list", annotations={"readOnlyHint": True})
 async def odoo_digest_list() -> str:
     """List all configured Odoo digests with their schedule and activation state."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -481,7 +481,7 @@ async def odoo_digest_list() -> str:
 @mcp.tool(name="odoo_digest_get", annotations={"readOnlyHint": True})
 async def odoo_digest_get(params: DigestGetInput) -> str:
     """Get full details and KPI values for a specific Odoo digest."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -499,7 +499,7 @@ async def odoo_digest_get(params: DigestGetInput) -> str:
 @mcp.tool(name="odoo_digest_send")
 async def odoo_digest_send(params: DigestSendInput) -> str:
     """Immediately send an Odoo digest email to its configured recipients."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -512,7 +512,7 @@ async def odoo_digest_send(params: DigestSendInput) -> str:
 @mcp.tool(name="odoo_digest_update")
 async def odoo_digest_update(params: DigestUpdateInput) -> str:
     """Update an Odoo digest's periodicity, activation state, or next run date."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     vals: Dict[str, Any] = {}
