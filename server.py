@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Odoo MCP Server — Cloud SSE Edition.
+"""Odoo MCP Server — Cloud Edition (streamable HTTP).
 
 Run locally:  python server.py
 Deploy:       Set env vars and expose PORT (default 8000).
-MCP config:   { "type": "sse", "url": "https://<host>/sse" }
+MCP config:   { "type": "http", "url": "https://<host>/mcp" }
               Add header  Authorization: Bearer <MCP_SECRET>  if MCP_SECRET is set.
 """
 
 import json
 import os
 import sys
-from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -62,55 +61,54 @@ class OdooSession:
         self.authenticated = True
         return uid
 
-    async def call_kw(self, model: str, method: str, args: list, kwargs: dict) -> Any:
+    async def _rpc(self, model: str, method: str, args: list, kwargs: dict) -> dict:
         resp = await self.client.post(
             f"{ODOO_URL}/web/dataset/call_kw",
             json={"jsonrpc": "2.0", "method": "call", "id": _next_id(),
                   "params": {"model": model, "method": method, "args": args, "kwargs": kwargs}},
         )
         resp.raise_for_status()
-        data = resp.json()
-        if data.get("error"):
-            err = data["error"]
+        return resp.json()
+
+    async def call_kw(self, model: str, method: str, args: list, kwargs: dict) -> Any:
+        data = await self._rpc(model, method, args, kwargs)
+        err = data.get("error")
+        if err and "SessionExpired" in str(err.get("data", {}).get("name", "")):
+            await self.authenticate()
+            data = await self._rpc(model, method, args, kwargs)
+            err = data.get("error")
+        if err:
             msg = err.get("data", {}).get("message") or err.get("message", str(err))
             raise RuntimeError(f"Odoo RPC error: {msg}")
         return data["result"]
 
-    async def close(self) -> None:
-        await self.client.aclose()
 
-
-_session: Optional[OdooSession] = None
-
-
-@asynccontextmanager
-async def app_lifespan(app):
-    global _session
-    _session = OdooSession()
-    if ODOO_URL and ODOO_DB and ODOO_USERNAME and ODOO_PASSWORD:
-        try:
-            uid = await _session.authenticate()
-            print(f"Odoo authenticated uid={uid}", file=sys.stderr)
-        except Exception as e:
-            print(f"WARNING: Odoo auth failed: {e}", file=sys.stderr)
-    else:
-        print("WARNING: Missing ODOO_URL/ODOO_DB/ODOO_USERNAME/ODOO_PASSWORD env vars", file=sys.stderr)
-    yield {}
-    await _session.close()
+_session = OdooSession()
 
 
 mcp = FastMCP(
     "odoo_mcp",
-    lifespan=app_lifespan,
     # Disable DNS rebinding protection — we use Bearer token auth instead
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
 
 
-def _ensure_auth() -> str:
-    if _session is None or not _session.authenticated:
-        return "Error: Not authenticated. Check ODOO_URL, ODOO_DB, ODOO_USERNAME, ODOO_PASSWORD env vars."
-    return ""
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request: Request) -> Response:
+    return Response("ok")
+
+
+async def _ensure_auth() -> str:
+    if _session.authenticated:
+        return ""
+    if not (ODOO_URL and ODOO_DB and ODOO_USERNAME and ODOO_PASSWORD):
+        return "Error: Missing ODOO_URL, ODOO_DB, ODOO_USERNAME or ODOO_PASSWORD env vars."
+    try:
+        uid = await _session.authenticate()
+        print(f"Odoo authenticated uid={uid}", file=sys.stderr)
+        return ""
+    except Exception as e:
+        return f"Error: Odoo authentication failed: {_handle_error(e)}"
 
 
 def _handle_error(e: Exception) -> str:
@@ -273,7 +271,7 @@ class ListModelsInput(BaseModel):
 @mcp.tool(name="odoo_search_read", annotations={"readOnlyHint": True})
 async def odoo_search_read(params: SearchReadInput) -> str:
     """Search and read records from any Odoo model."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -292,7 +290,7 @@ async def odoo_search_read(params: SearchReadInput) -> str:
 @mcp.tool(name="odoo_get_record", annotations={"readOnlyHint": True})
 async def odoo_get_record(params: GetRecordInput) -> str:
     """Get a single Odoo record by its integer ID."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -310,7 +308,7 @@ async def odoo_get_record(params: GetRecordInput) -> str:
 @mcp.tool(name="odoo_search_count", annotations={"readOnlyHint": True})
 async def odoo_search_count(params: SearchCountInput) -> str:
     """Count records in an Odoo model matching a domain filter."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -324,7 +322,7 @@ async def odoo_search_count(params: SearchCountInput) -> str:
 @mcp.tool(name="odoo_create")
 async def odoo_create(params: CreateInput) -> str:
     """Create a new record in any Odoo model."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -338,7 +336,7 @@ async def odoo_create(params: CreateInput) -> str:
 @mcp.tool(name="odoo_write")
 async def odoo_write(params: WriteInput) -> str:
     """Update one or more records in an Odoo model."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -352,7 +350,7 @@ async def odoo_write(params: WriteInput) -> str:
 @mcp.tool(name="odoo_unlink", annotations={"destructiveHint": True})
 async def odoo_unlink(params: UnlinkInput) -> str:
     """Permanently delete records from an Odoo model. WARNING: Irreversible."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -365,7 +363,7 @@ async def odoo_unlink(params: UnlinkInput) -> str:
 @mcp.tool(name="odoo_fields_get", annotations={"readOnlyHint": True})
 async def odoo_fields_get(params: FieldsGetInput) -> str:
     """Get field definitions for an Odoo model."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -383,7 +381,7 @@ async def odoo_fields_get(params: FieldsGetInput) -> str:
 @mcp.tool(name="odoo_name_search", annotations={"readOnlyHint": True})
 async def odoo_name_search(params: NameSearchInput) -> str:
     """Search Odoo records by display name (partial match)."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -398,7 +396,7 @@ async def odoo_name_search(params: NameSearchInput) -> str:
 @mcp.tool(name="odoo_execute")
 async def odoo_execute(params: ExecuteInput) -> str:
     """Execute any method on an Odoo model (e.g. action_confirm, button_validate)."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
@@ -414,7 +412,7 @@ async def odoo_execute(params: ExecuteInput) -> str:
 @mcp.tool(name="odoo_list_models", annotations={"readOnlyHint": True})
 async def odoo_list_models(params: ListModelsInput) -> str:
     """List all installed Odoo models."""
-    err = _ensure_auth()
+    err = await _ensure_auth()
     if err:
         return err
     try:
