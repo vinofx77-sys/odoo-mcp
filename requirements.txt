@@ -1,4 +1,4 @@
-mcp[cli]
+mcp[cli]>=1.10,<2
 httpx
 uvicorn[standard]
 pydantic
