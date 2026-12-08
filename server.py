@@ -3,10 +3,11 @@
 
 Run locally:  python server.py
 Deploy:       Set env vars and expose PORT (default 8000).
-MCP config:   { "type": "http", "url": "https://<host>/mcp" }
-              Add header  Authorization: Bearer <MCP_SECRET>  if MCP_SECRET is set.
+Claude Code:  https://<host>/mcp  with header  Authorization: Bearer <MCP_SECRET>
+claude.ai:    custom connector URL  https://<host>/k/<MCP_SECRET>/mcp
 """
 
+import hmac
 import json
 import os
 import sys
@@ -17,7 +18,6 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, ConfigDict, field_validator
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -428,17 +428,45 @@ async def odoo_list_models(params: ListModelsInput) -> str:
 
 # ── Auth middleware ───────────────────────────────────────────────────────────
 
-class BearerAuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        if not MCP_SECRET:
-            return await call_next(request)
-        # Allow health check without auth
-        if request.url.path == "/health":
-            return await call_next(request)
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or auth[7:] != MCP_SECRET:
-            return Response("Unauthorized", status_code=401)
-        return await call_next(request)
+class SecretAuthMiddleware:
+    """Accept the secret either as  Authorization: Bearer <MCP_SECRET>
+    (Claude Code) or inside the URL as  /k/<MCP_SECRET>/mcp  (claude.ai custom
+    connectors, which cannot send custom headers). The URL form is rewritten
+    to /mcp before it reaches the MCP app."""
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    async def _send_plain(send, status: int, body: bytes) -> None:
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not MCP_SECRET:
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        if path == "/health":
+            return await self._send_plain(send, 200, b"ok")
+        # No OAuth here: tell connector clients so, instead of a 401.
+        if path.startswith("/.well-known/"):
+            return await self._send_plain(send, 404, b"Not found")
+
+        prefix = "/k/"
+        if path.startswith(prefix):
+            key, _, rest = path[len(prefix):].partition("/")
+            if hmac.compare_digest(key, MCP_SECRET):
+                scope = dict(scope)
+                scope["path"] = "/" + rest
+                scope["raw_path"] = scope["path"].encode()
+                return await self.app(scope, receive, send)
+            return await self._send_plain(send, 401, b"Unauthorized")
+
+        auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode()
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], MCP_SECRET):
+            return await self.app(scope, receive, send)
+        return await self._send_plain(send, 401, b"Unauthorized")
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -451,9 +479,9 @@ if __name__ == "__main__":
     # Streamable-HTTP transport — endpoint: POST /mcp
     # Claude Code: claude mcp add --transport http odoo-cloud https://<host>/mcp
     starlette_app = mcp.streamable_http_app()
-    starlette_app.add_middleware(BearerAuthMiddleware)
+    app = SecretAuthMiddleware(starlette_app)
     uvicorn.run(
-        starlette_app,
+        app,
         host=HOST,
         port=PORT,
         log_level="info",
